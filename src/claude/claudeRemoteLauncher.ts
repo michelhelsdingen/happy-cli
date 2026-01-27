@@ -441,15 +441,19 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
         // Clean up permission handler
         permissionHandler.reset();
 
-        // Reset Terminal
-        process.stdin.off('data', abort);
-        if (process.stdin.isTTY) {
-            process.stdin.setRawMode(false);
-        }
+        // Unmount Ink
         if (inkInstance) {
             inkInstance.unmount();
+            inkInstance = null;
         }
         messageBuffer.clear();
+
+        // Basic stdin cleanup - PTY isolation in local mode means we don't need
+        // elaborate hacks to prevent terminal state leaking between modes
+        if (hasTTY && process.stdin.isTTY) {
+            process.stdin.setRawMode(false);
+        }
+        process.stdin.pause();
 
         // Resolve abort future
         if (abortFuture) { // Just in case of error

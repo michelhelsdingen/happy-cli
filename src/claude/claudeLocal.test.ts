@@ -2,13 +2,18 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { claudeLocal } from './claudeLocal';
 
 // Use vi.hoisted to ensure mock functions are available when vi.mock factory runs
-const { mockSpawn, mockClaudeFindLastSession } = vi.hoisted(() => ({
-    mockSpawn: vi.fn(),
-    mockClaudeFindLastSession: vi.fn()
+const { mockSpawnClaudeInPty, mockClaudeFindLastSession, mockCreateFd3Server } = vi.hoisted(() => ({
+    mockSpawnClaudeInPty: vi.fn(),
+    mockClaudeFindLastSession: vi.fn(),
+    mockCreateFd3Server: vi.fn()
 }));
 
-vi.mock('node:child_process', () => ({
-    spawn: mockSpawn
+vi.mock('./pty', () => ({
+    spawnClaudeInPty: mockSpawnClaudeInPty
+}));
+
+vi.mock('./fd3Server', () => ({
+    createFd3Server: mockCreateFd3Server
 }));
 
 vi.mock('@/ui/logger', () => ({
@@ -42,24 +47,22 @@ describe('claudeLocal --continue handling', () => {
     let onSessionFound: any;
 
     beforeEach(() => {
-        // Mock spawn to resolve immediately
-        mockSpawn.mockReturnValue({
-            stdio: [null, null, null, null],
-            on: vi.fn((event, callback) => {
-                // Immediately call the 'exit' callback
-                if (event === 'exit') {
-                    process.nextTick(() => callback(0));
-                }
-            }),
-            addListener: vi.fn(),
-            removeListener: vi.fn(),
-            kill: vi.fn(),
-            stdout: { on: vi.fn() },
-            stderr: { on: vi.fn() },
-            stdin: {
-                on: vi.fn(),
-                end: vi.fn()
-            }
+        // Mock fd3 server
+        mockCreateFd3Server.mockResolvedValue({
+            socketPath: '/tmp/test-fd3.sock',
+            close: vi.fn(async () => {}),
+        });
+
+        // Mock PTY spawn - immediately trigger exit
+        mockSpawnClaudeInPty.mockImplementation((opts: any) => {
+            // Schedule exit callback on next tick
+            process.nextTick(() => opts.onExit(0));
+            return {
+                write: vi.fn(),
+                resize: vi.fn(),
+                kill: vi.fn(),
+                pid: 12345,
+            };
         });
 
         onSessionFound = vi.fn();
@@ -80,11 +83,12 @@ describe('claudeLocal --continue handling', () => {
             claudeArgs: ['--continue'] // User wants to continue last session
         });
 
-        // Verify spawn was called
-        expect(mockSpawn).toHaveBeenCalled();
+        // Verify PTY spawn was called
+        expect(mockSpawnClaudeInPty).toHaveBeenCalled();
 
-        // Get the args passed to spawn (second argument is the array)
-        const spawnArgs = mockSpawn.mock.calls[0][1];
+        // Get the args passed to PTY spawn
+        const spawnOpts = mockSpawnClaudeInPty.mock.calls[0][0];
+        const spawnArgs = spawnOpts.args;
 
         // Should NOT contain --continue (converted to --resume)
         expect(spawnArgs).not.toContain('--continue');
@@ -112,7 +116,8 @@ describe('claudeLocal --continue handling', () => {
             claudeArgs: ['--continue']
         });
 
-        const spawnArgs = mockSpawn.mock.calls[0][1];
+        const spawnOpts = mockSpawnClaudeInPty.mock.calls[0][0];
+        const spawnArgs = spawnOpts.args;
 
         // Should contain --session-id for new session
         expect(spawnArgs).toContain('--session-id');
@@ -133,7 +138,8 @@ describe('claudeLocal --continue handling', () => {
             claudeArgs: [] // No session flags - new session
         });
 
-        const spawnArgs = mockSpawn.mock.calls[0][1];
+        const spawnOpts = mockSpawnClaudeInPty.mock.calls[0][0];
+        const spawnArgs = spawnOpts.args;
         expect(spawnArgs).toContain('--session-id');
         expect(spawnArgs).not.toContain('--continue');
         expect(spawnArgs).not.toContain('--resume');
@@ -150,7 +156,8 @@ describe('claudeLocal --continue handling', () => {
             claudeArgs: [] // No --continue
         });
 
-        const spawnArgs = mockSpawn.mock.calls[0][1];
+        const spawnOpts = mockSpawnClaudeInPty.mock.calls[0][0];
+        const spawnArgs = spawnOpts.args;
         expect(spawnArgs).toContain('--resume');
         expect(spawnArgs).toContain('existing-session-123');
         expect(spawnArgs).not.toContain('--session-id');
@@ -169,8 +176,9 @@ describe('claudeLocal --continue handling', () => {
             claudeArgs
         });
 
-        // Verify spawn was called without --continue (it gets converted to --resume)
-        const spawnArgs = mockSpawn.mock.calls[0][1];
+        // Verify PTY spawn was called without --continue (it gets converted to --resume)
+        const spawnOpts = mockSpawnClaudeInPty.mock.calls[0][0];
+        const spawnArgs = spawnOpts.args;
         expect(spawnArgs).not.toContain('--continue');
         expect(spawnArgs).toContain('--other-flag');
     });
@@ -187,7 +195,8 @@ describe('claudeLocal --continue handling', () => {
         });
 
         // --resume should still be in spawn args (NOT extracted)
-        const spawnArgs = mockSpawn.mock.calls[0][1];
+        const spawnOpts = mockSpawnClaudeInPty.mock.calls[0][0];
+        const spawnArgs = spawnOpts.args;
         expect(spawnArgs).toContain('--resume');
         // Should NOT have auto-found session ID
         expect(spawnArgs).not.toContain('--session-id');
@@ -206,7 +215,8 @@ describe('claudeLocal --continue handling', () => {
         });
 
         // Should use provided ID in spawn args
-        const spawnArgs = mockSpawn.mock.calls[0][1];
+        const spawnOpts = mockSpawnClaudeInPty.mock.calls[0][0];
+        const spawnArgs = spawnOpts.args;
         expect(spawnArgs).toContain('--resume');
         expect(spawnArgs).toContain('abc-123-def');
         // Should NOT add --session-id (resume takes precedence)
@@ -226,7 +236,23 @@ describe('claudeLocal --continue handling', () => {
             claudeArgs
         });
 
-        const spawnArgs = mockSpawn.mock.calls[0][1];
+        const spawnOpts = mockSpawnClaudeInPty.mock.calls[0][0];
+        const spawnArgs = spawnOpts.args;
         expect(spawnArgs).toContain('-r');
+    });
+
+    it('should pass HAPPY_FD3_SOCKET env var to PTY process', async () => {
+        mockClaudeFindLastSession.mockReturnValue(null);
+
+        await claudeLocal({
+            abort: new AbortController().signal,
+            sessionId: null,
+            path: '/tmp',
+            onSessionFound,
+            claudeArgs: []
+        });
+
+        const spawnOpts = mockSpawnClaudeInPty.mock.calls[0][0];
+        expect(spawnOpts.env.HAPPY_FD3_SOCKET).toBe('/tmp/test-fd3.sock');
     });
 });

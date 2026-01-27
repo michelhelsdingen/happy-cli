@@ -147,11 +147,36 @@ async function unpackTools() {
     }
 }
 
+/**
+ * Fix node-pty spawn-helper permissions.
+ * node-pty's prebuilt binaries may be installed without execute permissions,
+ * which causes posix_spawnp to fail at runtime.
+ */
+function fixNodePtyPermissions() {
+    if (os.platform() === 'win32') return;
+
+    const nodeModulesDir = path.resolve(__dirname, '..', 'node_modules', 'node-pty', 'prebuilds');
+    if (!fs.existsSync(nodeModulesDir)) return;
+
+    const dirs = fs.readdirSync(nodeModulesDir);
+    for (const dir of dirs) {
+        const spawnHelper = path.join(nodeModulesDir, dir, 'spawn-helper');
+        if (fs.existsSync(spawnHelper)) {
+            try {
+                fs.chmodSync(spawnHelper, 0o755);
+            } catch {
+                // May not have permissions, not critical
+            }
+        }
+    }
+}
+
 // Export for use as module
 module.exports = { unpackTools, getPlatformDir, getToolsDir };
 
 // Run if executed directly
 if (require.main === module) {
+    fixNodePtyPermissions();
     unpackTools()
         .then(result => {
             process.exit(0);

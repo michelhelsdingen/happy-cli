@@ -1,14 +1,13 @@
-import { spawn } from "node:child_process";
 import { resolve, join } from "node:path";
-import { createInterface } from "node:readline";
 import { mkdirSync, existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { logger } from "@/ui/logger";
-import { claudeCheckSession } from "./utils/claudeCheckSession";
 import { claudeFindLastSession } from "./utils/claudeFindLastSession";
 import { getProjectPath } from "./utils/path";
 import { projectPath } from "@/projectPath";
 import { systemPrompt } from "./utils/systemPrompt";
+import { spawnClaudeInPty } from "./pty";
+import { createFd3Server } from "./fd3Server";
 
 
 // Get Claude CLI path from project root
@@ -152,6 +151,7 @@ export async function claudeLocal(opts: {
     // Thinking state
     let thinking = false;
     let stopThinkingTimeout: NodeJS.Timeout | null = null;
+    const activeFetches = new Map<number, { hostname: string; path: string; startTime: number }>();
     const updateThinking = (newThinking: boolean) => {
         if (thinking !== newThinking) {
             thinking = newThinking;
@@ -162,32 +162,70 @@ export async function claudeLocal(opts: {
         }
     };
 
-    // Spawn the process
+    // Create fd3 server for thinking state communication (replaces fd3 pipe)
+    const fd3Server = await createFd3Server({
+        onLine: (line) => {
+            try {
+                const message = JSON.parse(line);
+
+                switch (message.type) {
+                    case 'fetch-start':
+                        activeFetches.set(message.id, {
+                            hostname: message.hostname,
+                            path: message.path,
+                            startTime: message.timestamp
+                        });
+
+                        if (stopThinkingTimeout) {
+                            clearTimeout(stopThinkingTimeout);
+                            stopThinkingTimeout = null;
+                        }
+
+                        updateThinking(true);
+                        break;
+
+                    case 'fetch-end':
+                        activeFetches.delete(message.id);
+
+                        if (activeFetches.size === 0 && thinking && !stopThinkingTimeout) {
+                            stopThinkingTimeout = setTimeout(() => {
+                                if (activeFetches.size === 0) {
+                                    updateThinking(false);
+                                }
+                                stopThinkingTimeout = null;
+                            }, 500); // Small delay to avoid flickering
+                        }
+                        break;
+
+                    default:
+                        logger.debug(`[ClaudeLocal] Unknown message type: ${message.type}`);
+                }
+            } catch (e) {
+                logger.debug(`[ClaudeLocal] Non-JSON fd3 line: ${line}`);
+            }
+        }
+    });
+
+    // Spawn Claude Code in an isolated PTY
     try {
-        // Start the interactive process
-        process.stdin.pause();
-        await new Promise<void>((r, reject) => {
-            const args: string[] = []
+        await new Promise<void>((resolve, reject) => {
+            const args: string[] = [];
 
             // Session/resume args depend on whether we're in offline mode or hook mode
             if (!opts.hookSettingsPath) {
                 // Offline mode: We control session ID
                 const hasResumeFlag = opts.claudeArgs?.includes('--resume') || opts.claudeArgs?.includes('-r');
                 if (startFrom) {
-                    // Resume existing session (Claude preserves the session ID)
-                    args.push('--resume', startFrom)
+                    args.push('--resume', startFrom);
                 } else if (!hasResumeFlag && newSessionId) {
-                    // New session with our generated UUID
-                    args.push('--session-id', newSessionId)
+                    args.push('--session-id', newSessionId);
                 }
             } else {
                 // Normal mode with hook: Add --resume if we found a session to resume
-                // (Flags have been extracted, so we re-add --resume with the session ID we found)
                 if (startFrom) {
                     args.push('--resume', startFrom);
                 }
             }
-            // If hasResumeFlag && !startFrom: --resume is in claudeArgs, let Claude handle it
 
             args.push('--append-system-prompt', systemPrompt);
 
@@ -201,7 +239,7 @@ export async function claudeLocal(opts: {
 
             // Add custom Claude arguments
             if (opts.claudeArgs) {
-                args.push(...opts.claudeArgs)
+                args.push(...opts.claudeArgs);
             }
 
             // Add hook settings for session tracking (when available)
@@ -215,106 +253,67 @@ export async function claudeLocal(opts: {
             }
 
             // Prepare environment variables
-            // Note: Local mode uses global Claude installation with --session-id flag
-            // Launcher only intercepts fetch for thinking state tracking
             const env = {
                 ...process.env,
-                ...opts.claudeEnvVars
-            }
+                ...opts.claudeEnvVars,
+                HAPPY_FD3_SOCKET: fd3Server.socketPath,
+            };
 
-            logger.debug(`[ClaudeLocal] Spawning launcher: ${claudeCliPath}`);
+            logger.debug(`[ClaudeLocal] Spawning in PTY: ${claudeCliPath}`);
             logger.debug(`[ClaudeLocal] Args: ${JSON.stringify(args)}`);
 
-            const child = spawn('node', [claudeCliPath, ...args], {
-                stdio: ['inherit', 'inherit', 'inherit', 'pipe'],
-                signal: opts.abort,
+            // Put stdin in raw mode for transparent keystroke forwarding to PTY
+            const wasRaw = process.stdin.isRaw;
+            if (process.stdin.isTTY) {
+                process.stdin.setRawMode(true);
+            }
+            process.stdin.resume();
+
+            const ptyProc = spawnClaudeInPty({
+                command: 'node',
+                args: [claudeCliPath, ...args],
                 cwd: opts.path,
                 env,
-            });
-
-            // Listen to the custom fd (fd 3) for thinking state tracking
-            if (child.stdio[3]) {
-                const rl = createInterface({
-                    input: child.stdio[3] as any,
-                    crlfDelay: Infinity
-                });
-
-                // Track active fetches for thinking state
-                const activeFetches = new Map<number, { hostname: string, path: string, startTime: number }>();
-
-                rl.on('line', (line) => {
-                    try {
-                        const message = JSON.parse(line);
-
-                        switch (message.type) {
-                            case 'fetch-start':
-                                activeFetches.set(message.id, {
-                                    hostname: message.hostname,
-                                    path: message.path,
-                                    startTime: message.timestamp
-                                });
-
-                                // Clear any pending stop timeout
-                                if (stopThinkingTimeout) {
-                                    clearTimeout(stopThinkingTimeout);
-                                    stopThinkingTimeout = null;
-                                }
-
-                                // Start thinking
-                                updateThinking(true);
-                                break;
-
-                            case 'fetch-end':
-                                activeFetches.delete(message.id);
-
-                                // Stop thinking when no active fetches
-                                if (activeFetches.size === 0 && thinking && !stopThinkingTimeout) {
-                                    stopThinkingTimeout = setTimeout(() => {
-                                        if (activeFetches.size === 0) {
-                                            updateThinking(false);
-                                        }
-                                        stopThinkingTimeout = null;
-                                    }, 500); // Small delay to avoid flickering
-                                }
-                                break;
-
-                            default:
-                                logger.debug(`[ClaudeLocal] Unknown message type: ${message.type}`);
-                        }
-                    } catch (e) {
-                        // Not JSON, ignore (could be other output)
-                        logger.debug(`[ClaudeLocal] Non-JSON line from fd3: ${line}`);
+                onData: (data) => {
+                    // Write PTY output directly to real terminal
+                    process.stdout.write(data);
+                },
+                onExit: (code, signal) => {
+                    // Restore stdin state
+                    process.stdin.removeListener('data', onStdinData);
+                    process.stdout.removeListener('resize', onResize);
+                    if (process.stdin.isTTY) {
+                        process.stdin.setRawMode(wasRaw ?? false);
                     }
-                });
+                    process.stdin.pause();
 
-                rl.on('error', (err) => {
-                    console.error('Error reading from fd 3:', err);
-                });
-
-                // Cleanup on child exit
-                child.on('exit', () => {
-                    if (stopThinkingTimeout) {
-                        clearTimeout(stopThinkingTimeout);
+                    if (opts.abort.aborted) {
+                        resolve();
+                    } else if (signal) {
+                        reject(new Error(`Process terminated with signal: ${signal}`));
+                    } else {
+                        resolve();
                     }
-                    updateThinking(false);
-                });
-            }
-            child.on('error', (error) => {
-                // Ignore
+                },
+                signal: opts.abort,
             });
-            child.on('exit', (code, signal) => {
-                if (signal === 'SIGTERM' && opts.abort.aborted) {
-                    // Normal termination due to abort signal
-                    r();
-                } else if (signal) {
-                    reject(new Error(`Process terminated with signal: ${signal}`));
-                } else {
-                    r();
-                }
-            });
+
+            // Forward user keystrokes to PTY
+            const onStdinData = (data: Buffer | string) => {
+                ptyProc.write(typeof data === 'string' ? data : data.toString());
+            };
+            process.stdin.on('data', onStdinData);
+
+            // Forward terminal resize events to PTY
+            const onResize = () => {
+                const cols = process.stdout.columns || 80;
+                const rows = process.stdout.rows || 24;
+                ptyProc.resize(cols, rows);
+            };
+            process.stdout.on('resize', onResize);
         });
     } finally {
-        process.stdin.resume();
+        await fd3Server.close();
         if (stopThinkingTimeout) {
             clearTimeout(stopThinkingTimeout);
             stopThinkingTimeout = null;
