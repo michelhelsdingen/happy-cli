@@ -441,14 +441,28 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
         // Clean up permission handler
         permissionHandler.reset();
 
-        // Reset Terminal
-        process.stdin.off('data', abort);
-        if (process.stdin.isTTY) {
-            process.stdin.setRawMode(false);
-        }
+        // CRITICAL: Aggressive stdin cleanup to prevent duplicate characters in local mode
+        // Ink sets up various listeners that may not be fully cleaned by unmount()
+        logger.debug(`[remote] Pre-cleanup stdin: listeners=${process.stdin.listenerCount('data')}, paused=${process.stdin.isPaused()}`);
+
+        // First unmount Ink (this should remove its listeners)
         if (inkInstance) {
             inkInstance.unmount();
         }
+
+        // Remove ALL stdin listeners to ensure clean state
+        process.stdin.removeAllListeners('data');
+        process.stdin.removeAllListeners('readable');
+        process.stdin.removeAllListeners('keypress');
+
+        // Reset terminal state
+        if (process.stdin.isTTY) {
+            process.stdin.setRawMode(false);
+        }
+        process.stdin.pause();
+
+        logger.debug(`[remote] Post-cleanup stdin: listeners=${process.stdin.listenerCount('data')}, paused=${process.stdin.isPaused()}`);
+
         messageBuffer.clear();
 
         // Resolve abort future

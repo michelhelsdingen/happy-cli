@@ -164,8 +164,19 @@ export async function claudeLocal(opts: {
 
     // Spawn the process
     try {
-        // Start the interactive process
+        // CRITICAL: Clean up stdin completely before spawning child process
+        // This ensures no lingering listeners from Ink/remote mode interfere
+        // with the child's stdin handling (fixes duplicate character issue)
+        logger.debug(`[local] Pre-spawn stdin: listeners=${process.stdin.listenerCount('data')}, paused=${process.stdin.isPaused()}`);
+        process.stdin.removeAllListeners('data');
+        process.stdin.removeAllListeners('readable');
+        process.stdin.removeAllListeners('keypress');
+        if (process.stdin.isTTY) {
+            process.stdin.setRawMode(false);
+        }
         process.stdin.pause();
+        logger.debug(`[local] Stdin cleaned: listeners=${process.stdin.listenerCount('data')}, paused=${process.stdin.isPaused()}`);
+
         await new Promise<void>((r, reject) => {
             const args: string[] = []
 
@@ -230,6 +241,29 @@ export async function claudeLocal(opts: {
                 signal: opts.abort,
                 cwd: opts.path,
                 env,
+            });
+
+            // Forward signals to child process to prevent orphaned processes
+            // Note: signal: opts.abort handles programmatic abort (mode switching),
+            // but direct OS signals (e.g., kill, Ctrl+C) need explicit forwarding
+            // See: https://github.com/slopus/happy/issues/430 and PR #127
+            const forwardSignal = (signal: NodeJS.Signals) => {
+                if (child.pid && !child.killed) {
+                    child.kill(signal);
+                }
+            };
+            const onSigterm = () => forwardSignal('SIGTERM');
+            const onSigint = () => forwardSignal('SIGINT');
+            const onSighup = () => forwardSignal('SIGHUP');
+            process.on('SIGTERM', onSigterm);
+            process.on('SIGINT', onSigint);
+            process.on('SIGHUP', onSighup);
+
+            // Cleanup signal handlers when child exits to avoid leaks
+            child.on('exit', () => {
+                process.off('SIGTERM', onSigterm);
+                process.off('SIGINT', onSigint);
+                process.off('SIGHUP', onSighup);
             });
 
             // Listen to the custom fd (fd 3) for thinking state tracking
